@@ -1,7 +1,18 @@
 """PFCP node association and session state machine.
 
-A message passes four stages: parsing, node policy, session transition, and
-summary rendering.
+A message passes four stages, matching the migration design:
+
+1. ``parse_message`` decodes and canonically validates the wire text.
+2. Node-level validation covers heartbeat and association setup, including
+   the policy allow list.
+3. Session transitions enforce the association gate and the lifecycle rules
+   for establishment / modification / deletion.
+4. ``run_session`` / ``encode_summary`` render the aggregate summary.
+
+Every rejection is a pure decision: it only increments the rejection
+counter and returns a :class:`Event`.  It never creates a session, never
+advances the accepted-sequence high-water mark, and never mutates an
+existing session.
 """
 
 from __future__ import annotations
@@ -17,10 +28,22 @@ MESSAGES = (
     "session_deletion",
 )
 IE_ORDER = ("node", "pdr", "far", "qer")
+IE_RANK = {name: index for index, name in enumerate(IE_ORDER)}
 SESSION_IES = ("pdr", "far", "qer")
+
+# Generic decimal used by policy documents (values are range checked).
 DECIMAL = re.compile(r"[0-9]+\Z")
-SEID = re.compile(r"0x[0-9a-fA-F]{16}\Z")
+# Canonical wire decimal: no leading zeros and no bare zero.
+CANONICAL_DECIMAL = re.compile(r"[1-9][0-9]*\Z")
+# SEID marker: exactly sixteen uppercase hexadecimal digits after ``0x``.
+SEID = re.compile(r"0x[0-9A-F]{16}\Z")
+# Lowercase node name: starts with a lowercase letter, then letters/digits/-.
 NODE = re.compile(r"[a-z][a-z0-9-]*\Z")
+
+SEQ_MIN = 1
+SEQ_MAX = 0xFFFFFF  # 16777215
+IE_VALUE_MIN = 1
+IE_VALUE_MAX = 255
 
 
 class PfcpError(ValueError):
@@ -75,47 +98,80 @@ class Report:
     node: str
 
 
+def _parse_ie(item):
+    """Decode one ``name:value`` information element.
+
+    Returns ``(name, value)`` where ``value`` is the raw string.  The list
+    level enforces canonical ordering and uniqueness via rank strictly
+    increasing, so this only validates a single element's shape/value.
+    """
+    name, sep, value = item.partition(":")
+    if not sep or name not in IE_RANK:
+        raise PfcpError("malformed information element: %s" % item)
+    if name == "node":
+        if not NODE.match(value):
+            raise PfcpError("node name must be a lowercase node name: %s" % value)
+    elif not CANONICAL_DECIMAL.match(value) or not (
+        IE_VALUE_MIN <= int(value) <= IE_VALUE_MAX
+    ):
+        raise PfcpError("session element value must be a decimal from 1 to 255")
+    return name, value
+
+
 def parse_message(text):
-    """Parse one canonical PFCP message."""
+    """Parse one canonical PFCP message into a :class:`Message`."""
     if not isinstance(text, str):
         raise PfcpError("message must be text")
     parts = text.split()
     if len(parts) != 4:
-        raise PfcpError("a message carries four fields")
+        raise PfcpError("a message carries exactly four fields")
     msg_type, seq_text, seid_text, ies_text = parts
+
     if msg_type not in MESSAGES:
         raise PfcpError("unknown message type: %s" % msg_type)
-    if not DECIMAL.match(seq_text):
-        raise PfcpError("sequence must be a canonical decimal")
+
+    if not CANONICAL_DECIMAL.match(seq_text):
+        raise PfcpError("sequence must be a canonical decimal without leading zeros")
     seq = int(seq_text)
-    if not 1 <= seq <= 0xFFFFFF:
-        raise PfcpError("sequence is out of range")
+    if not SEQ_MIN <= seq <= SEQ_MAX:
+        raise PfcpError("sequence is out of range (1..16777215)")
+
     if seid_text == "-":
+        # Dash is the canonical node-level marker for SEID zero.
         seid = 0
     else:
         if not SEID.match(seid_text):
-            raise PfcpError("seid must be 0x and sixteen uppercase hex digits")
+            raise PfcpError(
+                "seid must be 0x followed by exactly sixteen uppercase hex digits"
+            )
         seid = int(seid_text[2:], 16)
+
     if ies_text == "-":
         ies = ()
     else:
         ies = tuple(ies_text.split(","))
-        names = []
+        previous_rank = -1
         for item in ies:
-            name, sep, value = item.partition(":")
-            if not sep or name not in IE_ORDER:
-                raise PfcpError("malformed information element: %s" % item)
-            if name == "node":
-                if not NODE.match(value):
-                    raise PfcpError("node name is malformed")
-            elif not DECIMAL.match(value) or not 1 <= int(value) <= 255:
-                raise PfcpError("session element ids are one to 255")
-            names.append(name)
+            name, _value = _parse_ie(item)
+            rank = IE_RANK[name]
+            if rank <= previous_rank:
+                # Equal rank means a duplicate; a smaller rank means the
+                # elements are not in the mandated node,pdr,far,qer order.
+                raise PfcpError(
+                    "information elements must follow the canonical order and "
+                    "must not repeat"
+                )
+            previous_rank = rank
+
     return Message(msg_type=msg_type, seq=seq, seid=seid, ies=ies)
 
 
 def parse_policy(text):
-    """Parse the node policy document."""
+    """Parse the node policy document.
+
+    Lines are ``allow_node <name>...``, ``max_sessions <n>`` and
+    ``require_ies <name>...``; ``#`` comments and blank lines are ignored.
+    """
     if not isinstance(text, str):
         raise PolicyError("policy must be text")
     allow = None
@@ -134,7 +190,7 @@ def parse_policy(text):
                 raise PolicyError("allow_node needs at least one name")
             for value in values:
                 if not NODE.match(value):
-                    raise PolicyError("node name is malformed")
+                    raise PolicyError("node name is malformed: %s" % value)
             allow = tuple(values)
             continue
         if keyword == "require_ies":
@@ -161,7 +217,7 @@ def parse_policy(text):
             raise PolicyError("max_sessions must be a canonical decimal")
         limit = int(values[0])
         if not 1 <= limit <= 64:
-            raise PolicyError("max_sessions is out of range")
+            raise PolicyError("max_sessions is out of range (1..64)")
     if allow is None:
         raise PolicyError("policy needs an allow_node line")
     return Policy(
@@ -176,76 +232,152 @@ def new_node():
     return Node()
 
 
-def _names(message):
-    return [item.partition(":")[0] for item in message.ies]
+def _ie_names(message):
+    return tuple(item.partition(":")[0] for item in message.ies)
 
 
 def _reject(state, message, reason):
+    """Record a rejection.  No state machine field other than the counter
+    is touched, so a rejected message consumes neither sequence nor SEID."""
     state.rejected += 1
     return Event(
-        action="reject", msg_type=message.msg_type, seq=message.seq,
-        seid=message.seid, reason=reason,
+        action="reject",
+        msg_type=message.msg_type,
+        seq=message.seq,
+        seid=message.seid,
+        reason=reason,
     )
 
 
 def _accept(state, message, seid, reason=""):
+    """Record an acceptance and advance the stream high-water mark."""
     state.last_seq = message.seq
     state.accepted += 1
     return Event(
-        action="accept", msg_type=message.msg_type, seq=message.seq,
-        seid=seid, reason=reason,
+        action="accept",
+        msg_type=message.msg_type,
+        seq=message.seq,
+        seid=seid,
+        reason=reason,
     )
 
 
-def handle(state, message, policy):
-    """Run one message through association and session state."""
-    if not isinstance(state, Node):
-        raise PfcpError("handle needs a node state")
-    if not isinstance(policy, Policy):
-        raise PfcpError("handle needs a policy")
-    if message.msg_type == "heartbeat":
-        if message.seid or message.ies:
-            return _reject(state, message, "heartbeat carries no session")
-        return _accept(state, message, 0, "heartbeat accepted")
-    if message.msg_type == "association_setup":
-        if message.seid:
-            return _reject(state, message, "association setup is node level")
-        names = _names(message)
-        if names != ["node"]:
-            return _reject(state, message, "association setup carries one node element")
-        name = message.ies[0].partition(":")[2]
-        state.associated = True
-        state.name = name
-        return _accept(state, message, 0, "association established")
-    if message.msg_type == "session_establishment":
-        if message.seid:
-            return _reject(state, message, "establishment allocates the seid")
-        names = _names(message)
-        if "node" in names:
-            return _reject(state, message, "node element belongs to association setup")
-        if len(state.sessions) >= policy.max_sessions:
-            return _reject(state, message, "session limit reached")
-        seid = state.next_seid
-        state.next_seid += 1
-        state.sessions[seid] = tuple(message.ies)
-        return _accept(state, message, seid, "session established")
+def _handle_heartbeat(state, message):
+    # Heartbeat is node level: the canonical node-level SEID is zero and
+    # it carries no information elements.
+    if message.seid != 0 or message.ies:
+        return _reject(state, message, "heartbeat carries no session or elements")
+    return _accept(state, message, 0, "heartbeat accepted")
+
+
+def _handle_association_setup(state, message, policy):
+    if message.seid != 0:
+        return _reject(state, message, "association setup is node level and uses seid zero")
+    if len(message.ies) != 1 or _ie_names(message)[0] != "node":
+        return _reject(state, message, "association setup carries exactly one node element")
+    name = message.ies[0].partition(":")[2]
+    if name not in policy.allow_node:
+        # Rejected setup: do not associate and do not replace the current
+        # node name or any session state.
+        return _reject(state, message, "node is not in the policy allow list")
+    state.associated = True
+    state.name = name
+    return _accept(state, message, 0, "association established")
+
+
+def _handle_establishment(state, message, policy):
+    if message.seid != 0:
+        return _reject(state, message, "establishment SEID must be zero; the SEID is allocated locally")
+    names = _ie_names(message)
+    if "node" in names:
+        return _reject(state, message, "node element belongs to association setup")
+    missing = [name for name in policy.require_ies if name not in names]
+    if missing:
+        return _reject(
+            state,
+            message,
+            "establishment does not cover required elements: %s" % ",".join(missing),
+        )
+    if len(state.sessions) >= policy.max_sessions:
+        return _reject(state, message, "session limit reached")
+    # All validation passed: allocate the next local SEID and store the
+    # session.  Nothing above mutates state, so every earlier rejection
+    # leaves no session and does not burn an SEID.
+    seid = state.next_seid
+    state.next_seid = seid + 1
+    state.sessions[seid] = tuple(message.ies)
+    return _accept(state, message, seid, "session established")
+
+
+def _handle_modification(state, message):
     if message.seid not in state.sessions:
-        return _accept(state, message, message.seid, "session deleted")
-    if message.msg_type == "session_modification":
-        if not message.ies:
-            return _reject(state, message, "modification carries at least one element")
-        if "node" in _names(message):
-            return _reject(state, message, "node element belongs to association setup")
-        state.sessions[message.seid] = tuple(message.ies)
-        return _accept(state, message, message.seid, "session modified")
-    del state.sessions[message.seid]
+        return _reject(state, message, "unknown session SEID")
+    if not message.ies:
+        return _reject(state, message, "modification carries at least one information element")
+    if "node" in _ie_names(message):
+        return _reject(state, message, "node element belongs to association setup")
+    # Replace the stored element set wholesale (the message is the new
+    # canonical description of the session).
+    state.sessions[message.seid] = tuple(message.ies)
+    return _accept(state, message, message.seid, "session modified")
+
+
+def _handle_deletion(state, message):
+    if message.seid not in state.sessions:
+        return _reject(state, message, "unknown session SEID")
     if message.ies:
+        # Validate before deleting so a rejected deletion keeps the session.
         return _reject(state, message, "deletion carries no information elements")
+    del state.sessions[message.seid]
     return _accept(state, message, message.seid, "session deleted")
 
 
+def handle(state, message, policy):
+    """Run one parsed message through the four-stage state machine.
+
+    Returns an :class:`Event` describing the decision.  Semantic failures
+    are reported as ``action="reject"`` events; decode failures are raised
+    earlier by :func:`parse_message`.
+    """
+    if not isinstance(state, Node):
+        raise PfcpError("handle needs a Node state")
+    if not isinstance(message, Message):
+        raise PfcpError("handle needs a parsed Message")
+    if not isinstance(policy, Policy):
+        raise PfcpError("handle needs a Policy")
+
+    # Stream integrity: sequence numbers of accepted messages strictly
+    # increase.  The high-water mark only moves inside _accept, hence a
+    # rejected message (including a stale-sequence one) does not consume a
+    # sequence number and the same number may be retried.
+    if message.seq <= state.last_seq:
+        return _reject(state, message, "sequence number must strictly increase")
+
+    if message.msg_type == "heartbeat":
+        return _handle_heartbeat(state, message)
+    if message.msg_type == "association_setup":
+        return _handle_association_setup(state, message, policy)
+
+    # Every session message requires an established association.
+    if not state.associated:
+        return _reject(state, message, "session message requires an established association")
+
+    if message.msg_type == "session_establishment":
+        return _handle_establishment(state, message, policy)
+    if message.msg_type == "session_modification":
+        return _handle_modification(state, message)
+    if message.msg_type == "session_deletion":
+        return _handle_deletion(state, message)
+    # parse_message guarantees the type is known; this is defensive.
+    return _reject(state, message, "unknown message type")
+
+
 def run_session(lines, policy):
-    """Parse and handle a whole message stream."""
+    """Parse and handle a whole message stream against a fresh node state.
+
+    The same ``lines`` always produce an equal :class:`Report`, so replaying
+    a stream is deterministic.
+    """
     policy_doc = policy if isinstance(policy, Policy) else parse_policy(policy)
     state = new_node()
     events = []
@@ -263,7 +395,10 @@ def run_session(lines, policy):
 def encode_summary(report):
     """Render the node summary as one stable line."""
     return "node=%s sessions=%d accepted=%d rejected=%d" % (
-        report.node or "-", report.sessions, report.accepted, report.rejected
+        report.node or "-",
+        report.sessions,
+        report.accepted,
+        report.rejected,
     )
 
 
@@ -280,10 +415,10 @@ __all__ = [
     "Event",
     "Message",
     "Node",
-    "PfcpError",
     "Policy",
-    "PolicyError",
     "Report",
+    "PfcpError",
+    "PolicyError",
     "encode_summary",
     "format_events",
     "handle",
